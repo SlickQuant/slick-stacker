@@ -53,9 +53,9 @@ onto its levels' counters. Deriving a delta by hand at each of the two dozen
 call sites is exactly where this kind of code rots, so instead the contribution
 is recomputed from one definition and applied twice with opposite signs. It
 costs a handful of adds on paths that are already touching those cache lines.
-The price-to-level lookup (a division by the tick size) is the only expensive
-part, so each application resolves every distinct price once: the outgoing
-quantity always leaves the acked level, and a same-level resize lands there too.
+The price-to-level lookup is the only expensive part, so each application
+resolves every distinct price once: the outgoing quantity always leaves the
+acked level, and a same-level resize lands there too.
 
 `stacker::validate()` rebuilds every level through the same function and
 compares against the incrementally maintained values. The test suite calls it
@@ -78,6 +78,14 @@ a sell ladder upward, but both grow toward increasing depth, so every comparison
 in the reconcile loop is the same integer comparison on both sides. `Side` is a
 template parameter, so the one place the direction actually matters compiles to
 no branch at all.
+
+The division is by a runtime tick, so it doesn't compile to a multiply on its
+own. `detail::exact_divider` makes it one: a price on the grid is an exact
+multiple of the tick, and an exact quotient is a shift and a multiply by the
+tick's odd part's inverse modulo 2^64, negative prices included. The same
+multiply tells an off-grid price, because every non-multiple lands outside the
+range exact quotients occupy, so `depth_of` checks the grid and the depth bound
+with one compare.
 
 Levels live in a fixed array of `Traits::level_capacity` entries — a power of
 two — indexed by `depth & mask`. A slot is claimed for a depth on first use and
@@ -154,6 +162,51 @@ If the executor can store a 32-bit word alongside its own order record, the
 stacker keeps its slot index there instead and the table compiles away to an
 empty struct. Detection is a concept, so nothing is paid for the option when it
 is not taken.
+
+## Hosted order state
+
+An executor can go one step further and keep the slot itself. Its order object
+carries a 48-byte `order_state`, and the stacker keeps a `link_entry` per
+order instead of the 80-byte slot: the queue links, the identifier, and the
+price the order was placed at. That is 16 bytes with a 32-bit identifier and
+24 with a 64-bit one, so hosting shrinks the stacker's pool but keeps one. The
+handlers don't change. They reach an order through `slot()`, which in this mode
+returns a `hosted_slot`: the same member names, each a reference to wherever
+that field now lives.
+
+Three fields belong to the executor: the acknowledged price and quantity, and
+the filled quantity. The stacker reads them in place and never writes them.
+That leaves two gaps, each closed without a store into the executor's object:
+
+- An event's own changes. A handler updates those fields and then reads them
+  back, for example when an ack fires a deferred modify. The executor writes
+  its object only after the handler returns, so for the length of the handler
+  the event's order reads and writes an overlay: copies of the three fields.
+- Pool-mode bookkeeping. The pool stores a pull-up of `acked_qty` to
+  `filled + canceled` after every fill, cancel and acknowledgement. Hosted,
+  that becomes `max(acked_qty, filled + canceled)` on read, so the two agree
+  even when a venue acknowledges less than has already gone. The
+  saturating fill total becomes a flag: once the stacker's total reaches
+  `k_max_qty`, the fill reads as that, whatever the executor's counter has
+  wrapped to. Until the first ack, the executor's `acked_price` holds its own
+  sentinel, and the placed price in the `link_entry` stands in for it.
+
+An event on an acknowledged order therefore touches only the executor's order
+object, which the executor reads for the same report anyway. Each stacker takes
+a process-wide owner tag at construction and stamps it on every `order_state` it
+claims, so an event routed to the wrong stacker, or for a zeroed object, is
+ignored. `lookup` returns where the order lives, and the handler passes that by
+value to its slot, its overlay and every helper it calls, `retire` included, so
+the executor is asked once per event. A reconcile pass does the same for each
+order it visits. Without hosting the found order is just a slot index. Keeping
+it in a member instead was tried and cost twice the routing time: the handler's
+8-byte stores fed 16-byte reloads that could not forward.
+
+Release builds trust the owner tag and the handle in the order object and
+check nothing else. An executor that moves or reuses an object while the
+stacker still holds its order gets that event applied to the live order the
+handle names, not dropped. Checking more would mean reading the `link_entry`,
+the miss hosting exists to avoid. `validate()` catches it.
 
 ## Outstanding requests per order
 

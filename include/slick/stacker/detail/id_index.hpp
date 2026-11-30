@@ -92,6 +92,11 @@ public:
         return false;
     }
 
+    /// Start fetching the entry `find(id)` looks at first.
+    void prefetch([[maybe_unused]] const Id& id) const noexcept {
+        SLICK_STACKER_PREFETCH(&entries_[home(id)]);
+    }
+
     /// Returns `k_null_slot` when the id is unknown.
     [[nodiscard]] slot_index_t find(const Id& id) const noexcept {
         std::uint32_t i = home(id);
@@ -177,6 +182,7 @@ struct null_id_index {
     static constexpr bool is_active = false;
 
     bool insert(const Id&, slot_index_t) noexcept { return true; }
+    void prefetch(const Id&) const noexcept {}
     [[nodiscard]] slot_index_t find(const Id&) const noexcept { return k_null_slot; }
     bool erase(const Id&) noexcept { return true; }
     void clear() noexcept {}

@@ -6,6 +6,8 @@
 
 #include <cstdint>
 #include <limits>
+#include <random>
+#include <type_traits>
 
 using slick::stacker::k_max_price;
 using slick::stacker::k_min_price;
@@ -93,6 +95,101 @@ TEST(LevelRing, PriceOutOfReachIsRejected) {
     EXPECT_EQ(wide.depth_of(k_min_price), 0);
     EXPECT_EQ(wide.depth_of(k_max_price), 2);
     EXPECT_EQ(wide.price_at(2), k_max_price);
+}
+
+// `depth_of` divides by the tick with a shift and a multiplicative inverse. It
+// must agree with plain division for every tick shape (odd, even, a power of
+// two, one so large an exact quotient is itself the bound) on and off the grid,
+// either side of the anchor and at the edges of reach.
+template <class Ring>
+std::int32_t reference_depth(price_t anchor, price_t tick, price_t px) {
+    if (px < k_min_price || px > k_max_price) {
+        return k_invalid_depth;
+    }
+    const price_t diff = std::is_same_v<Ring, buy_ring> ? anchor - px : px - anchor;
+    if (diff % tick != 0) {
+        return k_invalid_depth;
+    }
+    const price_t depth = diff / tick;
+    return (depth < -k_max_depth || depth > k_max_depth) ? k_invalid_depth
+                                                         : static_cast<std::int32_t>(depth);
+}
+
+template <class Ring>
+void check_depths_match_division() {
+    std::mt19937_64 rng{7};
+    const price_t ticks[] = {1,
+                             2,
+                             3,
+                             10,
+                             25,
+                             64,
+                             125,
+                             1000,
+                             price_t{3} << 20,
+                             (price_t{1} << 33) + 1,
+                             (price_t{1} << 33) - 1,
+                             (price_t{3} << 40) + 7,
+                             k_max_price};
+    const price_t anchors[] = {0, 1'000'000, -1'000'000, k_min_price, k_max_price, -7, 12345};
+    for (const price_t tick : ticks) {
+        for (const price_t anchor : anchors) {
+            Ring ring;
+            ring.reset(anchor, tick);
+            auto check = [&](price_t px) {
+                const std::int32_t want = reference_depth<Ring>(anchor, tick, px);
+                ASSERT_EQ(ring.depth_of(px), want)
+                    << "tick " << tick << " anchor " << anchor << " px " << px;
+                if (want != k_invalid_depth) {
+                    ASSERT_EQ(ring.depth_of_known(px), want);
+                }
+            };
+            for (const std::int64_t k :
+                 {std::int64_t{0}, std::int64_t{1}, std::int64_t{-1}, std::int64_t{k_max_depth},
+                  -std::int64_t{k_max_depth}, std::int64_t{k_max_depth} + 1}) {
+                const auto px = static_cast<double>(anchor) + static_cast<double>(k) * tick;
+                if (px > static_cast<double>(k_min_price) &&
+                    px < static_cast<double>(k_max_price)) {
+                    const price_t on = anchor + static_cast<price_t>(k) * tick;
+                    check(on);
+                    check(on + 1);
+                    check(on - 1);
+                }
+            }
+            for (int i = 0; i < 2000; ++i) {
+                // Near the anchor, so many land on the grid, and anywhere at all.
+                const auto k = static_cast<std::int64_t>(rng() % 2001) - 1000;
+                const auto off = static_cast<std::int64_t>(rng() % 3) - 1;
+                const double near = static_cast<double>(anchor) + static_cast<double>(k) * tick;
+                if (near > static_cast<double>(k_min_price) &&
+                    near < static_cast<double>(k_max_price)) {
+                    check(anchor + k * tick + off);
+                }
+                check(static_cast<price_t>(rng()));
+            }
+        }
+    }
+}
+
+TEST(LevelRing, DepthMatchesDivisionForEveryTickShape) {
+    check_depths_match_division<buy_ring>();
+    check_depths_match_division<sell_ring>();
+}
+
+// With a tick this large, an exact quotient never reaches k_max_depth, and a
+// price off the grid can multiply out to a quotient between the two. Here
+// `q * tick` wraps past 2^64 into range, so the price looks like depth `q`.
+TEST(LevelRing, HugeTickOffGridPriceIsRejected) {
+    const auto tick = static_cast<std::uint64_t>((price_t{3} << 40) + 7);
+    const std::uint64_t q =
+        ((std::uint64_t{3} << 62) + tick - 1) / tick;  // q * tick >= 2^64 - 2^62
+    ASSERT_LT(q, static_cast<std::uint64_t>(k_max_depth));
+    const auto diff = static_cast<price_t>(q * tick);  // wrapped, negative, not a multiple
+    buy_ring ring;
+    ring.reset(0, static_cast<price_t>(tick));
+    ASSERT_GE(-diff, k_min_price);
+    ASSERT_LE(-diff, k_max_price);
+    EXPECT_EQ(ring.depth_of(-diff), k_invalid_depth);
 }
 
 TEST(LevelRing, IsBetterOrdersByCloserToMarket) {

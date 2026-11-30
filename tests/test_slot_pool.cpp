@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include <gtest/gtest.h>
+#include <slick/stacker/detail/order_slot.hpp>
 #include <slick/stacker/detail/slot_pool.hpp>
 
 #include <cstddef>
@@ -19,7 +20,7 @@ using slick::stacker::detail::slot_pool;
 
 namespace {
 
-using pool_t = slot_pool<std::uint64_t, 8>;
+using pool_t = slot_pool<order_slot<std::uint64_t>, 8>;
 
 }  // namespace
 

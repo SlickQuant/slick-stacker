@@ -6,6 +6,8 @@
 #include <slick/stacker/stacker.hpp>
 
 #include <cstdint>
+#include <deque>
+#include <limits>
 #include <unordered_map>
 #include <vector>
 
@@ -182,5 +184,93 @@ public:
 private:
     std::unordered_map<order_id_t, std::uint32_t> user_data_;
 };
+
+/// Same behaviour, with the executor hosting the stacker's per-order state in
+/// its own order objects. Selecting it turns `HasHostedOrders` on, and a second
+/// test binary runs the whole behavioural suite against it.
+///
+/// The order object is shaped like an integrator's: `acked_price` holds a
+/// sentinel until the first acknowledgement, and the quantities are unsigned.
+/// Its fields change only through `after_confirmed` and `after_filled`, the
+/// executor's half of the contract in `hosted_ref`.
+class mock_executor_hosted : public mock_executor {
+public:
+    /// Deliberately not `k_null_price`, so a stacker that confuses the two fails.
+    static constexpr price_t unacked_price = std::numeric_limits<price_t>::min();
+
+    struct order_object {
+        price_t acked_price = unacked_price;
+        std::uint64_t acked_qty = 0;
+        std::uint64_t filled_qty = 0;
+        slick::stacker::order_state state{};
+    };
+
+    /// The three fields the stacker reads, for checking it left them alone.
+    struct snapshot {
+        price_t acked_price;
+        std::uint64_t acked_qty;
+        std::uint64_t filled_qty;
+        bool operator==(const snapshot&) const = default;
+    };
+
+    order_id_t place(side_t s, price_t px, qty_t q, order_type_t type) {
+        const order_id_t id = mock_executor::place(s, px, q, type);
+        if (id != invalid_order_id) {
+            object(id) = order_object{};
+        }
+        return id;
+    }
+
+    slick::stacker::hosted_ref hosted(const order_id_t& id) {
+        ++hosted_calls;
+        order_object& o = object(id);
+        return {o.state, o.acked_price, as_signed(o.acked_qty), as_signed(o.filled_qty)};
+    }
+
+    void release_hosted(const order_id_t& id) { ++released[id]; }
+
+    // -- the executor's half of the contract, after each event ---------------
+
+    void after_confirmed(order_id_t id, price_t px, qty_t q) {
+        object(id).acked_price = px;
+        object(id).acked_qty = static_cast<std::uint64_t>(q);
+    }
+
+    void after_filled(order_id_t id, qty_t q) {
+        if (q > 0) {
+            object(id).filled_qty += static_cast<std::uint64_t>(q);
+        }
+    }
+
+    [[nodiscard]] snapshot snap(order_id_t id) {
+        const order_object& o = object(id);
+        return {o.acked_price, o.acked_qty, o.filled_qty};
+    }
+
+    /// The order object for `id`. One that was never placed reads as all zero.
+    order_object& object(order_id_t id) {
+        if (id >= objects_.size()) {
+            objects_.resize(static_cast<std::size_t>(id) + 1);  // keeps references valid
+        }
+        return objects_[static_cast<std::size_t>(id)];
+    }
+
+    /// How many times each order was released.
+    std::unordered_map<order_id_t, int> released;
+
+    /// Calls to `hosted`, which the stacker should make once per event.
+    int hosted_calls = 0;
+
+private:
+    static const std::int64_t& as_signed(const std::uint64_t& v) {
+        return reinterpret_cast<const std::int64_t&>(v);
+    }
+
+    std::deque<order_object> objects_;
+};
+
+// The hosted test binary keys everything off the concept. If it stopped
+// matching, that binary would quietly run the pool suite a second time.
+static_assert(slick::stacker::HasHostedOrders<mock_executor_hosted>);
 
 }  // namespace testing_support

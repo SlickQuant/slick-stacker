@@ -62,7 +62,7 @@ or fetched at configure time:
 include(FetchContent)
 FetchContent_Declare(slick-stacker
     GIT_REPOSITORY https://github.com/SlickQuant/slick-stacker.git
-    GIT_TAG        v0.2.0
+    GIT_TAG        v0.3.0
     GIT_SHALLOW    TRUE)
 FetchContent_MakeAvailable(slick-stacker)
 
@@ -314,7 +314,7 @@ and is free when it does not.
 
 ## Threading
 
-Single-threaded and lock-free: no mutexes, no atomics, no allocation after
+Single-threaded and lock-free: no mutexes, and no atomics or allocation after
 construction. Deliver market data and order events on the same thread that calls
 `quote` and `reconcile`. If they arrive on another thread, hand them across with
 an SPSC queue — [slick-queue](https://github.com/SlickQuant/slick-queue) is
@@ -366,6 +366,97 @@ Two other optional methods are picked up the same way:
 void flush();                       // called once per reconcile, after the last message
 bool can_act(const order_id_t& id); // veto acting on an order the gateway knows is finished
 ```
+
+## Keeping the order state in your order object
+
+Without this every order exists twice: your order object, and the stacker's own
+80-byte slot. If the slot has gone cold by the time an event arrives, as it does
+in a busy process, the event pays for a cache miss your order manager didn't.
+Give the stacker 48 bytes of your order object instead. It then keeps only a
+small link per order (queue links, id and placed price; 16 bytes with a 32-bit
+id, 24 with a 64-bit one), which no event on an acknowledged order touches:
+
+```cpp
+struct alignas(128) order {                    // two cache lines
+    // ... your 80 bytes, including acked_price, acked_qty, filled_qty ...
+    slick::stacker::order_state stacker{};     // 48 bytes, zeroed when created
+};
+
+static constexpr price_t unacked_price = NULL_PRICE;  // acked_price before the first ack
+slick::stacker::hosted_ref hosted(const order_id_t& id);  // {o.stacker, o.acked_price, o.acked_qty, o.filled_qty}
+void release_hosted(const order_id_t& id);     // the stacker is done with this order
+```
+
+Use an identifier that finds the object in one load, such as its pool index.
+The stacker reads your `acked_price`, `acked_qty` and `filled_qty` and never
+writes them. In return you keep them by these rules:
+
+- Call the stacker on each report **before** you update the order.
+- Then set `acked_price` and `acked_qty` to exactly the price and quantity you
+  passed to `on_accepted` or `on_replaced`, and add exactly the `fill_qty` you
+  passed to `on_filled` to `filled_qty`. Skip a fill of zero or less: the
+  stacker ignores it.
+- Change them at no other time, partial cancels and restatements included.
+- Don't move or reuse the order object before `release_hosted`. The stacker
+  holds a pointer into it for the length of each event, across its own calls
+  to `place`, `modify` and `cancel`, so keep order objects in a container that
+  never moves them, not a `std::vector` that grows in `place`.
+- Pull and settle before destroying a hosting stacker. It releases nothing on
+  destruction; any object it still holds keeps its owner tag and is yours to
+  reclaim.
+
+Unsigned quantities bind with `reinterpret_cast<const std::int64_t&>`. Break a
+rule and the level totals drift without an error, which `validate()` catches.
+Hosting takes precedence over the user-data hook.
+
+Both call names are reserved. Give your executor a member named `hosted` or
+`release_hosted` without the rest of the interface, with the wrong types, or
+with an `unacked_price` that isn't `constexpr`, and the stacker refuses to
+compile rather than quietly keeping its pool. Turning hosting off with a
+`requires` clause counts too, so put the calls in a derived executor instead.
+An executor that is `final` or has a virtual destructor gets a narrower check,
+which can miss overloads and private members.
+
+With per-order state in DRAM, a queue-position event costs about 133 ns hosted
+against 221 to 249 with a pool, and a fill through the order manager 167 against
+241 to 272. Hot, a fill costs about the same either way, and a mixed stream runs
+about 3 ns an event slower hosted, so it pays where orders go cold between
+events. Every variant in those numbers keeps the same order record and does the
+same work on it. See `docs/PERFORMANCE.md`.
+
+### Prefetching ahead
+
+Draining a queue of events, you know the orders coming up before you handle
+this one. Tell the stacker a few events ahead, and fetch your own record too:
+
+```cpp
+constexpr std::size_t ahead = 4;
+for (std::size_t i = 0; i < n; ++i) {
+    if (i + ahead < n) {
+        const order_id_t next = ev[i + ahead].id;
+        st.prefetch(next);                    // a hint: changes nothing
+        __builtin_prefetch(&orders[next]);    // your record; _mm_prefetch on MSVC
+    }
+    handle(ev[i]);
+}
+```
+
+Hosted, the stacker fetches the lines holding its state and your three fields.
+That only helps if `hosted(id)` finds your object with no load of its own,
+like `&orders[id]`. If it probes a map, the probe is the miss.
+
+With the state in DRAM and events handled one at a time, four ahead cuts a
+queue-position event by about two thirds and a fill by half, and one ahead gets
+more than half of that. Four and eight ahead can't be told apart, and 16 is no
+better. With the hash the stacker can reach only the index entry; with the
+user-data hook, nothing at all, since the slot index sits in your record and
+only your own prefetch can reach it. A fill that finishes an order still misses
+on the order's link entry, whose index is in the state and so can't be fetched
+ahead.
+
+Within a burst the processor already overlaps much of each miss, so the extra
+prefetches cost 3 to 7 ns an event hot and at best broke even with a megabyte of
+other work between bursts. Only a busier run saw them pay.
 
 ## Performance
 

@@ -32,6 +32,7 @@ commit before comparing a figure against your own run.
 | [Quoting](#quoting), [Slicing](#slicing) | `78d2b7d` |
 | [Events](#events) | `ab3fdeb` |
 | [What resizing on reprice is worth](#what-resizing-on-reprice-is-worth) | `9643a24` (initial implementation); the "capped" variant is that tree with the reprice resizing taken out |
+| [Cold order state](#cold-order-state), [Mixed workload](#mixed-workload) | `f9da5de` plus everything under Unreleased in `CHANGELOG.md` |
 
 ## Reproducing
 
@@ -153,12 +154,20 @@ and mark nothing dirty. Both handlers test the gate's new state first, since
 that is what fails, and reach its old state and the level's other conditions
 only on the rare update that passes; that took the queue feed from 32 to 18 ns.
 The book feed gained nothing measurable from the same reordering. It starts by
-turning the price into a ring depth, a 64-bit division by `tick_size`, which
-is the likelier cost there.
+turning the price into a ring depth, which at the time was a 64-bit division by
+`tick_size`. That is a shift and a multiply now (see `ARCHITECTURE.md`), which
+took 7 to 18% off a fill.
 
 `BM_OnFilled` fills each order a unit at a time at the price it rests at, as a
 venue would, so every fill's target update lands on that order's own level.
 The orders are sized so that none completes during a run.
+
+`BM_RecordRoute_*` and `BM_RecordFill_*` are the same routing and fill for the
+three ways the stacker finds its state, each behind an order manager with the
+same record per order. A record fill is a whole execution report: the record
+check, the handler, the record write. They have names of their own so that no
+comparison ever pairs them with the thinner workloads above; see
+[Cold order state](#cold-order-state) for them side by side.
 
 `BM_EventBatchThenReconcile` is the shape the API is built around. Every event
 is a fill, spread across all nine levels — an update the next reconcile
@@ -178,6 +187,143 @@ Book and queue updates that cannot change the next reconcile — the gate is off
 the value did not change, the level is not being held back, or the gate stays
 shut after the update — record the value and do not mark the stacker dirty, so
 they never cost a reconcile at all. Only an update that opens the gate does.
+
+## Cold order state
+
+The event benchmarks keep every slot in L1. `bench_cold` doesn't. Each
+iteration streams `Arg` KiB through the cache and touches again only what stays
+warm however busy the process is: the levels, the stacker's header and config.
+Then it times one event on each of 63 orders in shuffled order, with an `lfence`
+after each so one miss can't hide behind the next.
+
+Every executor variant keeps the same 128-byte order record, the integrator's
+80 bytes plus 48 for whatever the variant needs, and the record is cold like
+everything else. A fill is a whole execution report: the order manager checks
+the record (its identifier on the first line, its status on the second), the
+stacker sees the fill, then the manager writes the record. So every fill row
+pays for the record. A queue-position update comes from market data and reads
+no record of its own. `HostedFirstLineOnly` is a manager whose check reads only
+the first line.
+
+These are medians of `ns/event` over three pinned runs of five repetitions, on a
+machine busier than for the tables above.
+
+| Benchmark | warm (`/0`) | state in L3 (`/4096`) | state in DRAM (`/65536`) |
+| --- | --- | --- | --- |
+| `BM_Cold_QueuePosition_Hashed` | 22.7 ns | 54.5 ns | 221 ns |
+| `BM_Cold_QueuePosition_UserData` | 23.2 ns | 58.6 ns | 249 ns |
+| `BM_Cold_QueuePosition_Hosted` | 19.2 ns | 31.0 ns | 133 ns |
+| `BM_Cold_Fill_Hashed` | 71.9 ns | 99.8 ns | 272 ns |
+| `BM_Cold_Fill_UserData` | 74.6 ns | 96.7 ns | 241 ns |
+| `BM_Cold_Fill_Hosted` | 54.5 ns | 84.0 ns | 167 ns |
+| `BM_Cold_Fill_HostedFirstLineOnly` | 58.5 ns | 66.7 ns | 162 ns |
+
+With a pool, a queue-position update misses twice in a row: on the hash index,
+or with user data on the record holding the slot index, then on the slot. A
+hosted one misses once, on the record line that holds the stacker's state.
+
+A fill pays the record miss in every variant. Hosted, that's nearly all of it:
+the stacker's state shares the record's lines, so its loads overlap the
+manager's own. With a pool the slot is a second miss, and with user data a
+dependent one. `HostedFirstLineOnly` costs no more than `Hosted`. The stacker
+finds the second line from the identifier alone, so its miss overlaps the
+manager's first-line miss, and the manager doesn't need to have read both lines.
+
+Hot, in the same session (medians of six runs):
+
+| Benchmark | Hashed | UserData | Hosted |
+| --- | --- | --- | --- |
+| `BM_RecordRoute_*` | 11.7 ns | 10.7 ns | 10.0 ns |
+| `BM_RecordFill_*` | 69.4 ns | 68.0 ns | 72.0 ns |
+
+A hosted fill used to cost 10 to 15 ns more than a pooled one, hot. Two changes
+closed most of that gap: the tick division became a multiply, and the handler now
+asks the executor for the order once, then passes the answer along by value.
+
+## Mixed workload
+
+`bench_mixed` runs a fixed stream over the same 64 orders: book updates 50%,
+queue positions 30%, fills 20%, the fills through the same order manager path.
+Events come in bursts of 16, each burst ends with a reconcile, and between
+bursts the process streams `Arg` KiB of other memory, untimed. It then waits a
+few microseconds so that prefetches still in flight don't land on the next
+burst. `BM_Mixed_*` times whole bursts, with no fences inside them, so misses in
+consecutive events overlap as they do in production. `ns/event` spreads a
+burst, its reconcile included, over its 16 events. `BM_Mixed_Baseline` is the
+manager's record work alone. These are medians of six pinned runs.
+
+| Benchmark | hot (`/0`) | 64 KiB between bursts | 1 MiB between bursts |
+| --- | --- | --- | --- |
+| `BM_Mixed_Baseline` | 5.8 ns | 13.6 ns | 28.1 ns |
+| `BM_Mixed_Hashed` | 40.9 ns | 58.6 ns | 110 ns |
+| `BM_Mixed_UserData` | 42.3 ns | 58.3 ns | 99.0 ns |
+| `BM_Mixed_Hosted` | 44.6 ns | 58.2 ns | 103 ns |
+
+Throughput barely separates the three. Hot, hosting is about 3 ns an event
+slower, in five runs of six. Under load the spread between runs is as large as
+the spread between variants.
+
+`BM_MixedLatency_*` times each event on its own between fenced timestamps and
+reports percentiles net of the timer, `p50 / p99` in ns (medians of three
+runs). The timestamp counter on this CPU moves in 10 ns steps, so read these
+to that grain.
+
+| | fill `/0` | fill `/64` | fill `/1024` | queue pos. `/0` | queue pos. `/64` | queue pos. `/1024` |
+| --- | --- | --- | --- | --- | --- | --- |
+| Baseline | 20 / 61 | 61 / 210 | 152 / 548 | 10 / 20 | 10 / 20 | 10 / 41 |
+| Hashed | 90 / 152 | 123 / 268 | 191 / 727 | 30 / 70 | 61 / 142 | 90 / 519 |
+| UserData | 70 / 132 | 109 / 239 | 181 / 577 | 30 / 61 | 61 / 132 | 90 / 470 |
+| Hosted | 90 / 142 | 100 / 305 | 162 / 591 | 20 / 51 | 41 / 90 | 61 / 383 |
+
+The market-data side is where hosting clearly helps: under load a queue-position
+update is a third faster at the median and a fifth faster at p99. Fills land
+within noise of the pool, since their latency is mostly the record miss the
+baseline already pays.
+
+## Prefetching ahead
+
+The `*Prefetch` variants of `bench_cold` and `bench_mixed` do what a caller
+draining a queue of events would: before handling an event, call
+`stacker::prefetch` for the one the second argument ahead of it, and for a
+report also fetch both lines of the order manager's record. Each cell is the
+change in `ns/event` at 1, 2, 4 and 8 events ahead against the same benchmark
+without prefetch, so negative means faster. They come from a quieter session
+than the tables above, so the baselines are left out rather than set beside
+those. Each value uses the best of three pinned runs' medians over three
+repetitions, since some benchmarks sit at one of two levels per process and the
+median of three runs doesn't remove that.
+
+| `bench_cold` | warm | L3 | DRAM |
+| --- | --- | --- | --- |
+| queue position, hashed | +1 / +1 / 0 / +1 | −7 / −9 / −10 / −7 | −43 / −59 / −55 / −48 |
+| queue position, user data | 0 / +1 / 0 / 0 | +1 / +4 / +15 / +5 | −6 / −7 / −11 / +15 |
+| queue position, hosted | +2 / +3 / +3 / +2 | −7 / −9 / −9 / −8 | −43 / −60 / −73 / −77 |
+| fill, hashed | +1 / +6 / 0 / +6 | −8 / −7 / −10 / −7 | −60 / −72 / −64 / −63 |
+| fill, user data | +5 / +4 / +13 / +2 | −15 / −13 / −9 / −18 | −69 / −79 / −77 / −90 |
+| fill, hosted | +2 / +4 / +1 / +3 | −9 / +17 / −4 / −6 | −37 / −53 / −63 / −63 |
+
+One event at a time from DRAM, prefetching cuts a hosted queue-position event
+by about two thirds and a hosted fill by half. Four and eight ahead are within
+each other's spread, and a separate run at 16 was no better. The stacker finds
+its own state from the identifier, so the coming events' misses run under this
+one. With the hash it reaches only the index entry, and with user data nothing,
+since the slot index is itself in the record. Pool fills gain from the caller's
+own record prefetch. A fill that finishes an order still misses on its
+`link_entry`, which no prefetch can reach. The warm and L3 fill cells swing by
+10 ns or more between runs, so read the trend from the DRAM column.
+
+| `bench_mixed` | hot | 64 KiB | 1 MiB |
+| --- | --- | --- | --- |
+| hashed | +5 / +3 / +5 / +7 | +1 / +1 / +4 / −1 | −3 / 0 / −2 / −1 |
+| user data | +5 / +6 / +6 / +7 | +4 / +4 / +5 / +4 | −1 / +1 / +4 / +8 |
+| hosted | +4 / +4 / +5 / +6 | +3 / +4 / +6 / +9 | +1 / +8 / +7 / +10 |
+
+In unfenced bursts the processor already overlaps much of each miss, so the
+prefetches are extra work: hot, they cost 3 to 7 ns an event at every distance,
+and here they never paid back, even with 1 MiB of other work between bursts.
+An earlier, busier session saw them gain up to 25 ns an event at 1 MiB with the
+hash, but not with user data. Neither session found a case for them inside a
+burst, so use them only where the events themselves find their orders cold.
 
 ## What resizing on reprice is worth
 
@@ -221,8 +367,11 @@ nothing when the configuration already forbids large orders.
 - **Order work** is index-linked list traversal within a level. No pointer
   chasing between allocations; the whole slot pool is one array.
 - **Accounting** is `detach`/`attach` around each mutation: at most three level
-  counters touched, on cache lines the pass is already reading.
+  counters touched, on cache lines the pass is already reading. Finding a
+  level's depth is a shift and a multiply.
 - **Routing** is one hash probe, or one indexed load with the user-data hook.
+  Hosted, it's one call to `hosted()` per event, and the order's state is on a
+  line the order manager reads anyway.
 
 Nothing allocates after construction, and there are no locks, atomics or virtual
 calls on any path.

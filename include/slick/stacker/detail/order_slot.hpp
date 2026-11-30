@@ -12,6 +12,97 @@
 SLICK_STACKER_NAMESPACE_BEGIN
 namespace detail {
 
+/// The bits of an order's `flags`.
+struct slot_flags {
+    /// This order could not be reduced when the stack needed it to be, so the
+    /// stacker is exposed to more quantity than it wants and must not add any
+    /// more anywhere until the situation clears.
+    static constexpr std::uint8_t flag_blocked_decrement = 1u << 0;
+
+    /// `qty_in_front` has been populated at least once since the order last
+    /// moved. Queue-gap gating refuses to act on a stale queue position.
+    static constexpr std::uint8_t flag_qp_valid = 1u << 1;
+
+    /// The order outlived the price grid it was booked against -- the stacker
+    /// re-anchored underneath it. It has been cancelled and contributes to no
+    /// level; it exists only so its terminal event can be matched and retired.
+    static constexpr std::uint8_t flag_orphaned = 1u << 2;
+
+    /// The slot is present in a level's order list.
+    static constexpr std::uint8_t flag_linked = 1u << 3;
+
+    /// The venue terminally rejected a modify of this order. Resending it would
+    /// only be rejected again, so the order is never modified from here on:
+    /// it is cancelled where it would have been shrunk or repriced.
+    static constexpr std::uint8_t flag_no_modify = 1u << 4;
+
+    /// Hosted only: the fill total reached `k_max_qty`. The executor adds each
+    /// fill whole, so its counter may since have wrapped, and the total reads
+    /// as `k_max_qty` from here on. `order_slot` saturates its own instead.
+    static constexpr std::uint8_t flag_fill_saturated = 1u << 5;
+};
+
+/// What every view of an order's state derives from its fields: the flags and
+/// the predicates the stacker decides on. Shared by `order_slot`, the stacker's
+/// own storage, and `hosted_slot`, a view of state kept in the executor's order
+/// object, so the two cannot drift apart.
+template <class Slot>
+struct slot_logic : slot_flags {
+    [[nodiscard]] SLICK_STACKER_ALWAYS_INLINE constexpr bool has_flag(
+        std::uint8_t f) const noexcept {
+        return (self().flags & f) != 0;
+    }
+    constexpr void set_flag(std::uint8_t f) noexcept { self().flags |= f; }
+    constexpr void clear_flag(std::uint8_t f) noexcept {
+        self().flags = static_cast<std::uint8_t>(self().flags & ~f);
+    }
+
+    /// Quantity the venue currently has working, per its last confirmation.
+    [[nodiscard]] SLICK_STACKER_ALWAYS_INLINE constexpr qty_t resting() const noexcept {
+        const Slot& s = self();
+        return static_cast<qty_t>(s.acked_qty) - static_cast<qty_t>(s.filled) - s.canceled;
+    }
+
+    /// Quantity we want working once every outstanding request has landed. A
+    /// cancel -- sent or merely deferred -- means we want none of it, so the
+    /// level's accounting reflects the intent the moment it is formed rather
+    /// than when the message finally goes out.
+    [[nodiscard]] SLICK_STACKER_ALWAYS_INLINE constexpr qty_t desired() const noexcept {
+        const Slot& s = self();
+        if (s.state == order_state_t::pending_cancel || s.pending == pending_action_t::cancel) {
+            return 0;
+        }
+        return s.order_qty - static_cast<qty_t>(s.filled) - s.canceled;
+    }
+
+    /// True while the venue owes us a response.
+    [[nodiscard]] SLICK_STACKER_ALWAYS_INLINE constexpr bool in_flight() const noexcept {
+        const auto st = self().state;
+        return st == order_state_t::pending_new || st == order_state_t::pending_modify ||
+               st == order_state_t::pending_cancel;
+    }
+
+    /// True when everything the stacker asked for has been confirmed and there
+    /// is nothing left to send.
+    [[nodiscard]] SLICK_STACKER_ALWAYS_INLINE constexpr bool settled() const noexcept {
+        const Slot& s = self();
+        return s.state == order_state_t::live && s.pending == pending_action_t::none &&
+               s.price == static_cast<price_t>(s.acked_price) &&
+               s.order_qty == static_cast<qty_t>(s.acked_qty);
+    }
+
+    /// True when the order is tracked at all.
+    [[nodiscard]] SLICK_STACKER_ALWAYS_INLINE constexpr bool active() const noexcept {
+        return self().state != order_state_t::free;
+    }
+
+private:
+    [[nodiscard]] constexpr const Slot& self() const noexcept {
+        return static_cast<const Slot&>(*this);
+    }
+    [[nodiscard]] constexpr Slot& self() noexcept { return static_cast<Slot&>(*this); }
+};
+
 /// Per-order state. One of these exists for every order the stacker believes
 /// is, or may shortly be, working at the venue.
 ///
@@ -30,7 +121,7 @@ namespace detail {
 /// comes first, so those paths touch one cache line instead of two; the prices
 /// and quantity counters follow, read by paths that touch the whole slot anyway.
 template <OrderIdLike Id>
-struct order_slot {
+struct order_slot : slot_logic<order_slot<Id>> {
     /// Identifier the executor returned from `place`.
     Id id{};
 
@@ -72,28 +163,6 @@ struct order_slot {
 
     std::uint8_t flags = 0;
 
-    /// This order could not be reduced when the stack needed it to be, so the
-    /// stacker is exposed to more quantity than it wants and must not add any
-    /// more anywhere until the situation clears.
-    static constexpr std::uint8_t flag_blocked_decrement = 1u << 0;
-
-    /// `qty_in_front` has been populated at least once since the order last
-    /// moved. Queue-gap gating refuses to act on a stale queue position.
-    static constexpr std::uint8_t flag_qp_valid = 1u << 1;
-
-    /// The order outlived the price grid it was booked against -- the stacker
-    /// re-anchored underneath it. It has been cancelled and contributes to no
-    /// level; it exists only so its terminal event can be matched and retired.
-    static constexpr std::uint8_t flag_orphaned = 1u << 2;
-
-    /// The slot is present in a level's order list.
-    static constexpr std::uint8_t flag_linked = 1u << 3;
-
-    /// The venue terminally rejected a modify of this order. Resending it would
-    /// only be rejected again, so the order is never modified from here on:
-    /// it is cancelled where it would have been shrunk or repriced.
-    static constexpr std::uint8_t flag_no_modify = 1u << 4;
-
     /// Price we want this order resting at -- the level it is booked under.
     price_t price = 0;
 
@@ -113,44 +182,10 @@ struct order_slot {
     /// reports as cancels.
     qty_t canceled = 0;
 
-    [[nodiscard]] constexpr bool has_flag(std::uint8_t f) const noexcept {
-        return (flags & f) != 0;
-    }
-    constexpr void set_flag(std::uint8_t f) noexcept { flags |= f; }
-    constexpr void clear_flag(std::uint8_t f) noexcept {
-        flags = static_cast<std::uint8_t>(flags & ~f);
-    }
-
-    /// Quantity the venue currently has working, per its last confirmation.
-    [[nodiscard]] constexpr qty_t resting() const noexcept { return acked_qty - filled - canceled; }
-
-    /// Quantity we want working once every outstanding request has landed. A
-    /// cancel -- sent or merely deferred -- means we want none of it, so the
-    /// level's accounting reflects the intent the moment it is formed rather
-    /// than when the message finally goes out.
-    [[nodiscard]] constexpr qty_t desired() const noexcept {
-        if (state == order_state_t::pending_cancel || pending == pending_action_t::cancel) {
-            return 0;
-        }
-        return order_qty - filled - canceled;
-    }
-
-    /// True while the venue owes us a response.
-    [[nodiscard]] constexpr bool in_flight() const noexcept {
-        return state == order_state_t::pending_new || state == order_state_t::pending_modify ||
-               state == order_state_t::pending_cancel;
-    }
-
-    /// True when everything the stacker asked for has been confirmed and there
-    /// is nothing left to send.
-    [[nodiscard]] constexpr bool settled() const noexcept {
-        return state == order_state_t::live && pending == pending_action_t::none &&
-               price == acked_price && order_qty == acked_qty;
-    }
-
-    /// True when the order is tracked at all.
-    [[nodiscard]] constexpr bool active() const noexcept { return state != order_state_t::free; }
+    /// Return the slot to the free list's state. See `slot_pool::release`.
+    constexpr void mark_free() noexcept { state = order_state_t::free; }
 };
+static_assert(sizeof(order_slot<std::uint64_t>) == 80, "order_slot layout changed");
 
 /// How a slot contributes to its levels' running totals.
 ///
@@ -168,8 +203,9 @@ struct slot_contribution {
     qty_t in_delta = 0;
 };
 
-template <OrderIdLike Id>
-[[nodiscard]] constexpr slot_contribution contribution_of(const order_slot<Id>& s) noexcept {
+template <class Slot>
+[[nodiscard]] SLICK_STACKER_ALWAYS_INLINE constexpr slot_contribution contribution_of(
+    const Slot& s) noexcept {
     slot_contribution c;
     const qty_t resting = s.resting();
 

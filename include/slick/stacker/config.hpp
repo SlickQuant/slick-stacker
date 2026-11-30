@@ -25,13 +25,39 @@
 
 #if defined(__GNUC__) || defined(__clang__)
 #define SLICK_STACKER_NEVER_INLINE __attribute__((noinline))
+#define SLICK_STACKER_ALWAYS_INLINE inline __attribute__((always_inline))
 #define SLICK_STACKER_COLD __attribute__((cold))
 #elif defined(_MSC_VER)
 #define SLICK_STACKER_NEVER_INLINE __declspec(noinline)
+#define SLICK_STACKER_ALWAYS_INLINE __forceinline
 #define SLICK_STACKER_COLD
 #else
 #define SLICK_STACKER_NEVER_INLINE
+#define SLICK_STACKER_ALWAYS_INLINE inline
 #define SLICK_STACKER_COLD
+#endif
+
+// A software prefetch into every cache level. It is a hint: it never faults
+// and changes no state, so a wrong address costs a wasted fetch and nothing
+// else. Where there is none, the address is not even computed.
+#if defined(__GNUC__) || defined(__clang__)
+#define SLICK_STACKER_PREFETCH(p) __builtin_prefetch((p), 0, 3)
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#include <xmmintrin.h>
+#define SLICK_STACKER_PREFETCH(p) _mm_prefetch(reinterpret_cast<const char*>(p), _MM_HINT_T0)
+#elif defined(_MSC_VER) && defined(_M_ARM64)
+#include <intrin.h>
+#define SLICK_STACKER_PREFETCH(p) __prefetch(p)
+#else
+#define SLICK_STACKER_PREFETCH(p) ((void)0)
+#endif
+
+// MSVC accepts `[[no_unique_address]]` but ignores it, so an empty member still
+// takes space there unless it is spelled MSVC's way.
+#if defined(_MSC_VER)
+#define SLICK_STACKER_NO_UNIQUE_ADDRESS [[msvc::no_unique_address]]
+#else
+#define SLICK_STACKER_NO_UNIQUE_ADDRESS [[no_unique_address]]
 #endif
 
 // ---------------------------------------------------------------------------

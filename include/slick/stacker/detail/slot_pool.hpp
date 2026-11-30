@@ -3,9 +3,7 @@
 
 #pragma once
 
-#include <slick/stacker/concepts.hpp>
 #include <slick/stacker/config.hpp>
-#include <slick/stacker/detail/order_slot.hpp>
 #include <slick/stacker/types.hpp>
 
 #include <cstdint>
@@ -20,13 +18,16 @@ namespace detail {
 /// is reported rather than thrown: the stacker treats a full pool the same way
 /// it treats a rejected `place`, by leaving the level short and retrying on the
 /// next reconcile.
-template <OrderIdLike Id, std::uint16_t Capacity>
+///
+/// `Slot` is `order_slot`, or `link_entry` when the executor hosts the order
+/// state. It needs `next`, `active()` and `mark_free()`.
+template <class Slot, std::uint16_t Capacity>
 class slot_pool {
     static_assert(Capacity > 0, "capacity must be non-zero");
     static_assert(Capacity < k_null_slot, "capacity must leave room for the null sentinel");
 
 public:
-    using slot_type = order_slot<Id>;
+    using slot_type = Slot;
 
     slot_pool() noexcept { reset(); }
 
@@ -51,7 +52,7 @@ public:
         // second 80-byte store per order. Marking it free is enough: every
         // reader of a slot tests `active()` before looking at anything else.
         slot_type& s = slots_[idx];
-        s.state = order_state_t::free;
+        s.mark_free();
         s.next = free_head_;
         free_head_ = idx;
         --in_use_;

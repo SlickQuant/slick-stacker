@@ -252,6 +252,49 @@ TEST(StackerTracking, AcceptForLessThanRequestedIsToppedUp) {
     EXPECT_EQ(h.exec.total(mark), 0u) << "a settled stack must go quiet";
 }
 
+// An acknowledgement for less than has already filled, as from a venue
+// reporting a stale size, leaves nothing resting and nothing negative on the
+// level. The order is finished, so it leaves, and the stack makes the rest up.
+TEST(StackerTracking, AcceptForLessThanAlreadyFilledLeavesNothingResting) {
+    buy_harness h{base_cfg()};
+    h.quote(1000, 25);
+    const auto id = placed_at(h.exec, 1000);
+    ASSERT_NE(id, mock_executor::invalid_order_id);
+    const auto live = h.st.live_order_count();
+
+    h.fill(id, 10);
+    h.ack_all_adjusting(id, 1000, 5);
+    EXPECT_EQ(h.acked(1000), 0);
+    EXPECT_EQ(h.working(1000), 0);
+    EXPECT_EQ(h.st.live_order_count(), live - 1) << "nothing of it is left at the venue";
+    ASSERT_CONSISTENT(h);
+
+    h.settle();
+    EXPECT_EQ(h.working(1000), 15) << "the 10 filled took the target down with it";
+    EXPECT_CONSISTENT(h);
+}
+
+// The same short acknowledgement with a modify deferred onto it. The order
+// stays, since the modify goes out from the ack, and it rests at nothing
+// rather than at less than nothing while the modify is in flight.
+TEST(StackerTracking, AcceptForLessThanAlreadyFilledWithAModifyDeferredOntoIt) {
+    auto cfg = base_cfg();
+    cfg.ack_required = true;
+    buy_harness h{cfg};
+    h.quote(1000, 25);
+    const auto id = placed_at(h.exec, 1000);
+    ASSERT_NE(id, mock_executor::invalid_order_id);
+    h.st.quote(1000, 20);
+    h.reconcile();
+    ASSERT_EQ(h.exec.count(mock_executor::kind::modify), 0u) << "deferred onto the ack";
+
+    h.fill(id, 10);
+    h.st.on_accepted(id, 1000, 5);
+    EXPECT_EQ(h.exec.count(mock_executor::kind::modify), 1u);
+    EXPECT_EQ(h.acked(1000), 0);
+    EXPECT_CONSISTENT(h);
+}
+
 TEST(StackerTracking, AcceptAtAnotherPriceIsFiledWhereItRests) {
     buy_harness h{base_cfg()};
     h.quote(1000, 25);

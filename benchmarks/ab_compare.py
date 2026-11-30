@@ -12,6 +12,10 @@ again for more rounds before it is reported, so one noisy round cannot fail it.
 
     ab_compare.py --base build-base/benchmarks --head build/benchmarks
 
+The default set includes the cold and mixed benchmarks, the case hosting is
+for. Their state lives in L3 and DRAM, so they are only as steady as the
+machine; read them on dedicated hardware. `--filter` narrows any set.
+
 Exits 1 on a confirmed regression, 2 on a usage or run error.
 """
 
@@ -119,6 +123,7 @@ def main():
     p.add_argument("--base", required=True, help="benchmark build directory of the baseline")
     p.add_argument("--head", required=True, help="benchmark build directory of the change")
     p.add_argument("--bench", action="append", help="benchmark executable (repeatable)")
+    p.add_argument("--filter", help="only benchmarks whose name matches this regex")
     p.add_argument("--rounds", type=int, default=3)
     p.add_argument("--confirm-rounds", type=int, default=5)
     p.add_argument("--reps", type=int, default=5)
@@ -134,7 +139,8 @@ def main():
         os.sched_setaffinity(0, {args.pin})  # inherited by every benchmark run
 
     cases = []
-    for bench in args.bench or ["bench_quote", "bench_events"]:
+    keep = re.compile(args.filter) if args.filter else None
+    for bench in args.bench or ["bench_quote", "bench_events", "bench_cold", "bench_mixed"]:
         base_exe, head_exe = find_exe(args.base, bench), find_exe(args.head, bench)
         if head_exe is None:
             print("error: %s not found under %s" % (bench, args.head), file=sys.stderr)
@@ -144,6 +150,8 @@ def main():
             continue
         base_names = set(list_benchmarks(base_exe))
         for name in list_benchmarks(head_exe):
+            if keep is not None and not keep.search(name):
+                continue
             if name in base_names:
                 cases.append(((bench, name), base_exe, head_exe))
             else:

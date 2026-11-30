@@ -148,6 +148,15 @@ public:
         dispatch(s, [&](auto& st) { st.on_queue_position(id, qty_in_front); });
     }
 
+    /// `stacker::prefetch` for the side's order `id`.
+    void prefetch(side_t s, const order_id_t& id) const noexcept {
+        if (s == side_t::buy) {
+            buy_.prefetch(id);
+        } else {
+            sell_.prefetch(id);
+        }
+    }
+
     [[nodiscard]] bool validate() const noexcept { return buy_.validate() && sell_.validate(); }
 
 private:

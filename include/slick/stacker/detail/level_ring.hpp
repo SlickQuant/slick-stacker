@@ -4,6 +4,7 @@
 #pragma once
 
 #include <slick/stacker/config.hpp>
+#include <slick/stacker/detail/exact_divider.hpp>
 #include <slick/stacker/detail/level.hpp>
 #include <slick/stacker/types.hpp>
 
@@ -54,6 +55,7 @@ public:
         SLICK_STACKER_ASSERT(price_in_range(anchor) && tick_size > 0);
         anchor_ = anchor;
         tick_size_ = tick_size;
+        tick_ = exact_divider{tick_size, static_cast<std::uint32_t>(k_max_depth)};
         for (auto& l : levels_) {
             l = level{};
         }
@@ -78,13 +80,9 @@ public:
             return k_invalid_depth;
         }
         const price_t diff = (Side == side_t::buy) ? (anchor_ - px) : (px - anchor_);
-        if (diff % tick_size_ != 0) [[unlikely]] {
-            return k_invalid_depth;
-        }
-        const price_t depth = diff / tick_size_;
-        // `-k_max_depth <= depth <= k_max_depth`, as one unsigned compare.
-        constexpr auto k_reach = static_cast<std::uint64_t>(k_max_depth);
-        if (static_cast<std::uint64_t>(depth) + k_reach > 2 * k_reach) [[unlikely]] {
+        const std::int64_t depth = tick_.exact(diff);
+        // On the grid, and `-k_max_depth <= depth <= k_max_depth`.
+        if (!tick_.within(diff, depth)) [[unlikely]] {
             return k_invalid_depth;
         }
         return static_cast<std::int32_t>(depth);
@@ -93,10 +91,10 @@ public:
     /// `depth_of` for a price already known to be addressable: one `depth_of`
     /// has accepted against the current anchor. None of the checks are
     /// repeated, which is what keeps level accounting -- the hottest caller --
-    /// down to a single division.
+    /// down to a shift and a multiply.
     [[nodiscard]] std::int32_t depth_of_known(price_t px) const noexcept {
         const price_t diff = (Side == side_t::buy) ? (anchor_ - px) : (px - anchor_);
-        const auto depth = static_cast<std::int32_t>(diff / tick_size_);
+        const auto depth = static_cast<std::int32_t>(tick_.exact(diff));
         SLICK_STACKER_ASSERT(depth_of(px) == depth);
         return depth;
     }
@@ -219,6 +217,7 @@ private:
     level levels_[Capacity]{};
     price_t anchor_ = 0;
     price_t tick_size_ = 1;
+    exact_divider tick_{1, static_cast<std::uint32_t>(k_max_depth)};
     std::int32_t min_depth_ = 0;
     std::int32_t max_depth_ = -1;
 };

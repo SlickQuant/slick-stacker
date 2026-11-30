@@ -13,7 +13,6 @@ namespace {
 
 using stacker_type = slick::stacker::stacker<bench_executor, side_t::buy>;
 
-constexpr price_t k_base = 1'000'000;
 constexpr price_t k_tick = 25;
 
 }  // namespace

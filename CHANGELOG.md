@@ -6,6 +6,42 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-11-29
+
+### Added
+
+- Hosted order state. An executor that satisfies `HasHostedOrders` keeps the
+  stacker's per-order state, a 48-byte `order_state`, in its own order object,
+  and the stacker keeps only a small link per order. The stacker reads the
+  executor's acknowledged price, acknowledged quantity and filled quantity in
+  place and never writes them, and asks `hosted()` once per event. An executor
+  with a member named `hosted` or `release_hosted` that does not satisfy the
+  concept is a compile error. The README lists the rules the executor keeps
+  them by.
+- `bench_cold`, which times events with per-order state evicted to L3 and to
+  DRAM, and `bench_mixed`, a mixed stream of market data and fills in bursts
+  with other work between them, timed per burst and as per-event percentiles.
+  Every executor variant in them keeps the same order manager record and does
+  the same work on it, as do `BM_RecordRoute_*` and `BM_RecordFill_*` in
+  `bench_events`.
+- `prefetch(id)` on `stacker` and `stacker_pair`: a hint that starts fetching
+  what the next event for `id` reads, so a caller draining several events can
+  overlap that event's misses with the current one's work.
+
+### Changed
+
+- Turning a price into a ring depth is a shift and a multiply by the tick's
+  inverse instead of a 64-bit division, which takes 7 to 18% off a fill.
+- `ab_compare.py` also compares `bench_cold` and `bench_mixed` by default, and
+  takes `--filter`.
+
+### Fixed
+
+- An acknowledgement for less than has already filled or been cancelled left
+  a negative quantity resting on the level, and an order it finished was never
+  retired. Nothing rests now, the finished order leaves, and `validate()`
+  asserts `acked_qty >= filled + canceled`.
+
 ## [0.2.0] - 2026-10-01
 
 ### Added
@@ -142,7 +178,8 @@ First release.
   compares against the incrementally maintained values.
 - 164 unit tests and two benchmark suites.
 
-[Unreleased]: https://github.com/SlickQuant/slick-stacker/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/SlickQuant/slick-stacker/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/SlickQuant/slick-stacker/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/SlickQuant/slick-stacker/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/SlickQuant/slick-stacker/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/SlickQuant/slick-stacker/releases/tag/v0.1.0

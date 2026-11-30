@@ -17,7 +17,7 @@ using slick::stacker::stacker_pair;
 
 namespace {
 
-using pair_type = stacker_pair<mock_executor, test_traits>;
+using pair_type = stacker_pair<default_executor, test_traits>;
 
 stacker_config base_cfg() {
     stacker_config cfg;
@@ -39,21 +39,27 @@ struct pair_harness {
             const side_t s = exec.side_of(m.id);
             switch (m.type) {
                 case mock_executor::kind::place:
-                    pair.on_accepted(s, m.id, m.price, m.qty);
+                    with_oms_confirmed(exec, m.id, m.price, m.qty,
+                                       [&] { pair.on_accepted(s, m.id, m.price, m.qty); });
                     break;
                 case mock_executor::kind::modify:
                     exec.confirm_modify(m.id);
-                    pair.on_replaced(s, m.id, m.price, m.qty);
+                    with_oms_confirmed(exec, m.id, m.price, m.qty,
+                                       [&] { pair.on_replaced(s, m.id, m.price, m.qty); });
                     break;
                 case mock_executor::kind::cancel: {
                     auto& o = exec.orders[m.id];
                     const qty_t left = o.qty - o.filled;
                     o.live = false;
-                    pair.on_canceled(s, m.id, left);
+                    with_oms_canceled(exec, m.id, [&] { pair.on_canceled(s, m.id, left); });
                     break;
                 }
             }
         }
+    }
+
+    void fill(side_t s, mock_executor::order_id_t id, qty_t q, price_t px) {
+        with_oms_filled(exec, id, q, [&] { pair.on_filled(s, id, q, px); });
     }
 
     void settle(int rounds = 8) {
@@ -69,7 +75,7 @@ struct pair_harness {
         ack_all();
     }
 
-    mock_executor exec;
+    default_executor exec;
     pair_type pair;
     std::size_t cursor = 0;
 };
@@ -318,8 +324,8 @@ TEST(StackerPair, FillsAreRoutedToTheRightSide) {
     ASSERT_NE(bid_id, 0u);
     ASSERT_NE(ask_id, 0u);
 
-    h.pair.on_filled(side_t::buy, bid_id, 10, 1000);
-    h.pair.on_filled(side_t::sell, ask_id, 5, 1010);
+    h.fill(side_t::buy, bid_id, 10, 1000);
+    h.fill(side_t::sell, ask_id, 5, 1010);
 
     EXPECT_EQ(h.pair.buy().acked_at(1000), 15);
     EXPECT_EQ(h.pair.sell().acked_at(1010), 20);
@@ -334,7 +340,7 @@ TEST(StackerPair, SeparateConfigurationPerSide) {
     ask_cfg.levels = 3;
     ask_cfg.stack_qty = 20;
 
-    mock_executor exec;
+    default_executor exec;
     pair_type pair{exec, bid_cfg, ask_cfg};
     pair.on_top_of_book(1000, 1010);
     pair.quote(1000, 25, 1010, 25);
